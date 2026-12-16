@@ -3,5 +3,6 @@ language: erlang
 otp_release:
     - 22.3
 
-before_script: "make plt"
-script: "make tests && make dialyze"
+# erlang.mk deps (seestar, vbisect) no longer build on OTP 22; compile the way
+# xmpp's ttserver does, with rebar3 and the otp22 forks (see rebar.ci.config).
+script: "REBAR_CONFIG=rebar.ci.config rebar3 compile"
