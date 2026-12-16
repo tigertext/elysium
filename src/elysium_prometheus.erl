@@ -58,8 +58,32 @@ report_metrics(Metric_Name, Cmd_Details, Duration) ->
 %% {Cmd_Type, KeySpace, Table} for a query, or undefined. Never raises: a crash
 %% here would put the query values into a crash report.
 cmd_details(Fun, Args) ->
-    try get_cmd_details(Fun, Args)
+    try get_cmd_details(Fun, Args) of
+        {_Cmd_Type, KeySpace, Table} = Details ->
+            %% The parser splits on spaces only: a query written without them
+            %% would hand back part of its values as keyspace or table.
+            case is_identifier(KeySpace) andalso is_identifier(Table) of
+                true  -> Details;
+                false -> undefined
+            end;
+        _ ->
+            undefined
     catch _:_ -> undefined
+    end.
+
+is_identifier([_ | _] = S) ->
+    lists:all(fun(C) -> (C >= $a andalso C =< $z) orelse (C >= $A andalso C =< $Z)
+                            orelse (C >= $0 andalso C =< $9) orelse C =:= $_
+              end, S);
+is_identifier(_) ->
+    false.
+
+%% The first token if it is a plain word (the CQL verb), else other.
+query_verb(Query) ->
+    Verb = hd(string:tokens(lists:flatten(Query), " ") ++ [""]),
+    case Verb =/= "" andalso lists:all(fun(C) -> is_integer(C) andalso ((C >= $a andalso C =< $z) orelse (C >= $A andalso C =< $Z)) end, Verb) of
+        true  -> Verb;
+        false -> other
     end.
 
 %% "INSERT keyspace.table" or "unknown": safe to log, never holds values.
@@ -124,7 +148,7 @@ do_get_cmd_details(Query) ->
                 _ ->
                     %% Only the verb: some queries carry their values inline.
                     lager:warning("Unrecognized Cassandra Query type ~p when report to prometheus",
-                                  [hd(string:tokens(lists:flatten(Query), " ") ++ [""])]),
+                                  [query_verb(Query)]),
                     undefined
             end
     end.
