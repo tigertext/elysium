@@ -5,4 +5,7 @@ otp_release:
 
 # erlang.mk deps (seestar, vbisect) no longer build on OTP 22; compile the way
 # xmpp's ttserver does, with rebar3 and the otp22 forks (see rebar.ci.config).
-script: "REBAR_CONFIG=rebar.ci.config rebar3 compile"
+# The rebar3 preinstalled on the image is broken, so fetch a release that runs on OTP 22.
+before_script:
+  - curl -fsSL https://github.com/erlang/rebar3/releases/download/3.18.0/rebar3 -o rebar3 && chmod +x rebar3
+script: "REBAR_CONFIG=rebar.ci.config ./rebar3 compile"
