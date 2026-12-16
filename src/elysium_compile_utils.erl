@@ -22,3 +22,4 @@ platform_opts() ->
         "18"   -> io:format("-Doperational_maps");
         _Other -> io:format("")
     end.
+this is not erlang.
