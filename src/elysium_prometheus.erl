@@ -78,19 +78,30 @@ is_identifier([_ | _] = S) ->
 is_identifier(_) ->
     false.
 
-%% The first token if it is a plain word (the CQL verb), else other.
+%% The first token if it is a known CQL verb, else other.
 query_verb(Query) ->
     Verb = hd(string:tokens(lists:flatten(Query), " ") ++ [""]),
-    case Verb =/= "" andalso lists:all(fun(C) -> is_integer(C) andalso ((C >= $a andalso C =< $z) orelse (C >= $A andalso C =< $Z)) end, Verb) of
+    case lists:member(Verb, ["SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP",
+                             "TRUNCATE", "USE", "BEGIN", "APPLY", "GRANT", "REVOKE", "LIST"]) of
         true  -> Verb;
         false -> other
     end.
 
 %% "INSERT keyspace.table" or "unknown": safe to log, never holds values.
-query_target(Fun, Args) ->
-    case cmd_details(Fun, Args) of
+%% Only the text before the first quote is parsed, so a quoted literal can
+%% never be taken for the keyspace or table.
+query_target(Fun, [Query | Rest]) ->
+    case cmd_details(Fun, [before_literal(Query) | Rest]) of
         {Cmd_Type, KeySpace, Table} -> Cmd_Type ++ " " ++ KeySpace ++ "." ++ Table;
         _                           -> "unknown"
+    end;
+query_target(_Fun, _Args) ->
+    "unknown".
+
+before_literal(Query) ->
+    case catch unicode:characters_to_list(Query) of
+        Chars when is_list(Chars) -> lists:takewhile(fun(C) -> not lists:member(C, "'\"$") end, Chars);
+        _                         -> ""
     end.
 
 collect_enabled() ->
