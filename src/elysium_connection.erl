@@ -49,7 +49,8 @@
          one_shot_query/5,
          get_buffer_strategy_module/1,
          with_connection/4,
-         with_connection/5
+         with_connection/5,
+         reason_tag/1
         ]).
 
 -include("elysium_types.hrl").
@@ -185,7 +186,7 @@ with_connection(Config, Mod, Fun, Args, Consistency)
                     Reply = elysium_buffering_strategy:handle_pending_request(Config, BS_Module, 0, Reply_Timeout, Node, Sid, Query_Request),
                     After_Exec_Cmd = erlang:timestamp(),
                     Exec_Cmd_Duration = timer:now_diff(After_Exec_Cmd, Before_Exec_Cmd),
-                    report_prometheus_metrics(cassandra_exec_cmd_duration_microseconds, {Fun, Args}, Exec_Cmd_Duration),
+                    report_prometheus_metrics(cassandra_exec_cmd_duration_microseconds, Fun, Args, Exec_Cmd_Duration),
                     handle_mod_fun_reply(Buffering_Strategy, Reply, Mod, Fun, Args)
             end
     end.
@@ -207,7 +208,7 @@ with_connection(Config, Mod, Fun, Args, Consistency, _Before_Checkout_Connection
                     Reply = elysium_buffering_strategy:handle_pending_request(Config, BS_Module, 0, Reply_Timeout, Node, Sid, Query_Request),
                     After_Exec_Cmd = erlang:timestamp(),
                     Exec_Cmd_Duration = timer:now_diff(After_Exec_Cmd, Before_Exec_Cmd),
-                    report_prometheus_metrics(cassandra_exec_cmd_duration_microseconds, {Fun, Args}, Exec_Cmd_Duration),
+                    report_prometheus_metrics(cassandra_exec_cmd_duration_microseconds, Fun, Args, Exec_Cmd_Duration),
                     handle_mod_fun_reply(Buffering_Strategy, Reply, Mod, Fun, Args)
             end
     end.
@@ -336,9 +337,27 @@ handle_mod_fun_reply(serial, {Err_Type, _Err_Data} = Error, Mod, Fun, Args)
 handle_mod_fun_reply(_Buffering_Strategy, Reply, _Mod, _Fun, _Args) ->
     Reply.
 
+%% Args holds the query and its bound values (api keys, secrets, message data),
+%% and the query text itself can carry values inline: log neither.
 report_error(Error, Module, Function, Args) ->
-    lager:error("~p:~p got ~p with ~p~n", [Module, Function, Error, Args]),
+    lager:error("~p:~p got ~p for ~s~n",
+                [Module, Function, error_summary(Error), elysium_prometheus:query_target(Function, Args)]),
     {error, Error}.
 
-report_prometheus_metrics(Type, {Fun, Args}, Checkout_Connection_Duration) ->
-    spawn(fun() -> elysium_prometheus:report_metrics(Type, {Fun, Args}, Checkout_Connection_Duration) end).
+error_summary({Type, N})      when is_integer(N) -> {Type, N};
+error_summary({Type, Reason})                    -> {Type, reason_tag(Reason)}.
+
+%% The atom that names an error, without the data it carries.
+-spec reason_tag(any()) -> atom().
+reason_tag(Reason) when is_atom(Reason) -> Reason;
+reason_tag(Reason) when is_tuple(Reason), tuple_size(Reason) > 0, is_atom(element(1, Reason)) -> element(1, Reason);
+reason_tag(_Reason) -> other.
+
+%% Parse the query here, only when metrics are on, so the spawned process
+%% never holds Args (a crash report there would log the values).
+report_prometheus_metrics(Type, Fun, Args, Duration) ->
+    case elysium_prometheus:collect_enabled() of
+        false -> ok;
+        true  -> Cmd_Details = elysium_prometheus:cmd_details(Fun, Args),
+                 spawn(fun() -> elysium_prometheus:report_metrics(Type, Cmd_Details, Duration) end)
+    end.

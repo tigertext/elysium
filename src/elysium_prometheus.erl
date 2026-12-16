@@ -3,7 +3,7 @@
 
 %% API
 -export([setup/0]).
--export([report_metrics/3]).
+-export([report_metrics/3, cmd_details/2, query_target/2, collect_enabled/0]).
 
 
 -define(DEFAULT_REGISTRY, default).
@@ -40,18 +40,37 @@ do_setup() ->
         {buckets, Exec_Cmd_Duration_Buckets},
         {help, "The time to execute cassandra commands against DB in microseconds."}]).
 
-report_metrics(Metric_Name, {Fun, Args}, Duration) ->
+%% Cmd_Details comes from cmd_details/2, computed by the caller, so this
+%% (spawned) call never holds the query values.
+report_metrics(Metric_Name, Cmd_Details, Duration) ->
     case if_collect_cassandra_metrics() of
         false ->
             ok;
         true ->
-            case get_cmd_details(Fun, Args) of
+            case Cmd_Details of
                 undefined ->
                     ok;
                 {Cmd_Type, KeySpace, Table} ->
                     prometheus_histogram:observe(Metric_Name, [?DEFAULT_MACHINE_NAME, KeySpace, Table, Cmd_Type], Duration)
             end
     end.
+
+%% {Cmd_Type, KeySpace, Table} for a query, or undefined. Never raises: a crash
+%% here would put the query values into a crash report.
+cmd_details(Fun, Args) ->
+    try get_cmd_details(Fun, Args)
+    catch _:_ -> undefined
+    end.
+
+%% "INSERT keyspace.table" or "unknown": safe to log, never holds values.
+query_target(Fun, Args) ->
+    case cmd_details(Fun, Args) of
+        {Cmd_Type, KeySpace, Table} -> Cmd_Type ++ " " ++ KeySpace ++ "." ++ Table;
+        _                           -> "unknown"
+    end.
+
+collect_enabled() ->
+    if_collect_cassandra_metrics().
 
 if_collect_cassandra_metrics() ->
     try config:get_env(prometheus_collect_cassandra_metrics, false)
@@ -103,7 +122,9 @@ do_get_cmd_details(Query) ->
                     [KeySpace, Table] = string:tokens(Key, "."),
                     {"CREATE", KeySpace, Table};
                 _ ->
-                    lager:warning("Unrecgonized Cassandra Query ~p when report to prometheus", [Query]),
+                    %% Only the verb: some queries carry their values inline.
+                    lager:warning("Unrecognized Cassandra Query type ~p when report to prometheus",
+                                  [hd(string:tokens(lists:flatten(Query), " ") ++ [""])]),
                     undefined
             end
     end.
