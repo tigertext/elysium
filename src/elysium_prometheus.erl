@@ -96,11 +96,12 @@ query_target(Fun, Args) ->
         _                           -> "unknown"
     end.
 
-%% Only the text before the first quote is parsed, so a quoted literal can
-%% never be taken for the keyspace or table.
+%% Only the text before the first quote or comment opener (/* // --) is
+%% parsed, so a literal or a comment can never be taken for the keyspace or
+%% table. Neither / nor - can appear in an unquoted identifier.
 before_literal(Query) ->
     case catch unicode:characters_to_list(Query) of
-        Chars when is_list(Chars) -> lists:takewhile(fun(C) -> not lists:member(C, "'\"$") end, Chars);
+        Chars when is_list(Chars) -> lists:takewhile(fun(C) -> not lists:member(C, "'\"$/-") end, Chars);
         _                         -> ""
     end.
 
