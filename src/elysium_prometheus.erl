@@ -57,8 +57,8 @@ report_metrics(Metric_Name, Cmd_Details, Duration) ->
 
 %% {Cmd_Type, KeySpace, Table} for a query, or undefined. Never raises: a crash
 %% here would put the query values into a crash report.
-cmd_details(Fun, Args) ->
-    try get_cmd_details(Fun, Args) of
+cmd_details(Fun, [Query | Rest]) ->
+    try get_cmd_details(Fun, [before_literal(Query) | Rest]) of
         {_Cmd_Type, KeySpace, Table} = Details ->
             %% The parser splits on spaces only: a query written without them
             %% would hand back part of its values as keyspace or table.
@@ -69,7 +69,9 @@ cmd_details(Fun, Args) ->
         _ ->
             undefined
     catch _:_ -> undefined
-    end.
+    end;
+cmd_details(_Fun, _Args) ->
+    undefined.
 
 is_identifier([_ | _] = S) ->
     lists:all(fun(C) -> (C >= $a andalso C =< $z) orelse (C >= $A andalso C =< $Z)
@@ -88,16 +90,14 @@ query_verb(Query) ->
     end.
 
 %% "INSERT keyspace.table" or "unknown": safe to log, never holds values.
-%% Only the text before the first quote is parsed, so a quoted literal can
-%% never be taken for the keyspace or table.
-query_target(Fun, [Query | Rest]) ->
-    case cmd_details(Fun, [before_literal(Query) | Rest]) of
+query_target(Fun, Args) ->
+    case cmd_details(Fun, Args) of
         {Cmd_Type, KeySpace, Table} -> Cmd_Type ++ " " ++ KeySpace ++ "." ++ Table;
         _                           -> "unknown"
-    end;
-query_target(_Fun, _Args) ->
-    "unknown".
+    end.
 
+%% Only the text before the first quote is parsed, so a quoted literal can
+%% never be taken for the keyspace or table.
 before_literal(Query) ->
     case catch unicode:characters_to_list(Query) of
         Chars when is_list(Chars) -> lists:takewhile(fun(C) -> not lists:member(C, "'\"$") end, Chars);
@@ -126,40 +126,33 @@ get_cmd_details(run_execute, _) ->
     undefined.
 
 do_get_cmd_details(Query) ->
-    case Query of
-        ["SELECT ", _, " FROM ", Key | _] ->
+    case string:tokens(lists:flatten(Query), " ") of
+        ["INSERT", "INTO", Key | _] ->
+            [KeySpace, Table] = string:tokens(Key, "."),
+            {"INSERT", KeySpace, Table};
+        ["SELECT" | Rest] ->
+            %% The table follows the first FROM, however many columns.
+            ["FROM", Key | _] = lists:dropwhile(fun(T) -> T =/= "FROM" end, Rest),
             [KeySpace, Table] = string:tokens(Key, "."),
             {"SELECT", KeySpace, Table};
+        ["UPDATE", Key | _] ->
+            [KeySpace, Table] = string:tokens(Key, "."),
+            {"UPDATE", KeySpace, Table};
+        ["DELETE", "FROM", Key | _] ->
+            [KeySpace, Table] = string:tokens(Key, "."),
+            {"DELETE", KeySpace, Table};
+        ["CREATE", "TABLE", "IF", "NOT", "EXISTS", Key | _] ->
+            [KeySpace, Table] = string:tokens(Key, "."),
+            {"CREATE", KeySpace, Table};
+        ["CREATE", "TABLE", Key | _] ->
+            [KeySpace, Table] = string:tokens(Key, "."),
+            {"CREATE", KeySpace, Table};
+        ["CREATE", "COLUMNFAMILY", Key | _] ->
+            [KeySpace, Table] = string:tokens(Key, "."),
+            {"CREATE", KeySpace, Table};
         _ ->
-            case string:tokens(lists:flatten(Query), " ") of
-                ["INSERT", "INTO", Key | _] ->
-                    [KeySpace, Table] = string:tokens(Key, "."),
-                    {"INSERT", KeySpace, Table};
-                ["SELECT", "count(*)", "FROM", Key | _] ->
-                    [KeySpace, Table] = string:tokens(Key, "."),
-                    {"SELECT", KeySpace, Table};
-                ["SELECT", _, "FROM", Key | _] ->
-                    [KeySpace, Table] = string:tokens(Key, "."),
-                    {"SELECT", KeySpace, Table};
-                ["UPDATE", Key | _] ->
-                    [KeySpace, Table] = string:tokens(Key, "."),
-                    {"UPDATE", KeySpace, Table};
-                ["DELETE", "FROM", Key | _] ->
-                    [KeySpace, Table] = string:tokens(Key, "."),
-                    {"DELETE", KeySpace, Table};
-                ["CREATE", "TABLE", "IF", "NOT", "EXISTS", Key | _] ->
-                    [KeySpace, Table] = string:tokens(Key, "."),
-                    {"CREATE", KeySpace, Table};
-                ["CREATE", "TABLE", Key | _] ->
-                    [KeySpace, Table] = string:tokens(Key, "."),
-                    {"CREATE", KeySpace, Table};
-                ["CREATE", "COLUMNFAMILY", Key | _] ->
-                    [KeySpace, Table] = string:tokens(Key, "."),
-                    {"CREATE", KeySpace, Table};
-                _ ->
-                    %% Only the verb: some queries carry their values inline.
-                    lager:warning("Unrecognized Cassandra Query type ~p when report to prometheus",
-                                  [query_verb(Query)]),
-                    undefined
-            end
+            %% Only the verb: some queries carry their values inline.
+            lager:warning("Unrecognized Cassandra Query type ~p when report to prometheus",
+                          [query_verb(Query)]),
+            undefined
     end.

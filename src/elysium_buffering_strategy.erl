@@ -35,6 +35,8 @@
 -include("elysium_audit_types.hrl").
 
 %% External API supplied for behaviour implementations to share.
+%% safe_stack/1 is exported for the xmpp log-redaction tests (CP-1050).
+-export([safe_stack/1]).
 -export([
          status/1,
          queue_status/2,
@@ -472,5 +474,6 @@ log_query_crash(Class, Reason, Reply_Pid, Target, Trace) ->
 safe_stack(Trace) ->
     [case Frame of
          {M, F, A, L} when is_list(A) -> {M, F, length(A), L};
+         {F, A, L}    when is_list(A) -> {F, length(A), L};
          Other                        -> Other
      end || Frame <- Trace].
