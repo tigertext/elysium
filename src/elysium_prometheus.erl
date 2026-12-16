@@ -3,7 +3,7 @@
 
 %% API
 -export([setup/0]).
--export([report_metrics/3]).
+-export([report_metrics/3, cmd_details/2, query_target/2, collect_enabled/0]).
 
 
 -define(DEFAULT_REGISTRY, default).
@@ -40,18 +40,73 @@ do_setup() ->
         {buckets, Exec_Cmd_Duration_Buckets},
         {help, "The time to execute cassandra commands against DB in microseconds."}]).
 
-report_metrics(Metric_Name, {Fun, Args}, Duration) ->
+%% Cmd_Details comes from cmd_details/2, computed by the caller, so this
+%% (spawned) call never holds the query values.
+report_metrics(Metric_Name, Cmd_Details, Duration) ->
     case if_collect_cassandra_metrics() of
         false ->
             ok;
         true ->
-            case get_cmd_details(Fun, Args) of
+            case Cmd_Details of
                 undefined ->
                     ok;
                 {Cmd_Type, KeySpace, Table} ->
                     prometheus_histogram:observe(Metric_Name, [?DEFAULT_MACHINE_NAME, KeySpace, Table, Cmd_Type], Duration)
             end
     end.
+
+%% {Cmd_Type, KeySpace, Table} for a query, or undefined. Never raises: a crash
+%% here would put the query values into a crash report.
+cmd_details(Fun, [Query | Rest]) ->
+    try get_cmd_details(Fun, [before_literal(Query) | Rest]) of
+        {_Cmd_Type, KeySpace, Table} = Details ->
+            %% The parser splits on spaces only: a query written without them
+            %% would hand back part of its values as keyspace or table.
+            case is_identifier(KeySpace) andalso is_identifier(Table) of
+                true  -> Details;
+                false -> undefined
+            end;
+        _ ->
+            undefined
+    catch _:_ -> undefined
+    end;
+cmd_details(_Fun, _Args) ->
+    undefined.
+
+is_identifier([_ | _] = S) ->
+    lists:all(fun(C) -> (C >= $a andalso C =< $z) orelse (C >= $A andalso C =< $Z)
+                            orelse (C >= $0 andalso C =< $9) orelse C =:= $_
+              end, S);
+is_identifier(_) ->
+    false.
+
+%% The first token if it is a known CQL verb, else other.
+query_verb(Query) ->
+    Verb = hd(string:tokens(lists:flatten(Query), " ") ++ [""]),
+    case lists:member(Verb, ["SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP",
+                             "TRUNCATE", "USE", "BEGIN", "APPLY", "GRANT", "REVOKE", "LIST"]) of
+        true  -> Verb;
+        false -> other
+    end.
+
+%% "INSERT keyspace.table" or "unknown": safe to log, never holds values.
+query_target(Fun, Args) ->
+    case cmd_details(Fun, Args) of
+        {Cmd_Type, KeySpace, Table} -> Cmd_Type ++ " " ++ KeySpace ++ "." ++ Table;
+        _                           -> "unknown"
+    end.
+
+%% Only the text before the first quote or comment opener (/* // --) is
+%% parsed, so a literal or a comment can never be taken for the keyspace or
+%% table. Neither / nor - can appear in an unquoted identifier.
+before_literal(Query) ->
+    case catch unicode:characters_to_list(Query) of
+        Chars when is_list(Chars) -> lists:takewhile(fun(C) -> not lists:member(C, "'\"$/-") end, Chars);
+        _                         -> ""
+    end.
+
+collect_enabled() ->
+    if_collect_cassandra_metrics().
 
 if_collect_cassandra_metrics() ->
     try config:get_env(prometheus_collect_cassandra_metrics, false)
@@ -72,38 +127,33 @@ get_cmd_details(run_execute, _) ->
     undefined.
 
 do_get_cmd_details(Query) ->
-    case Query of
-        ["SELECT ", _, " FROM ", Key | _] ->
+    case string:tokens(lists:flatten(Query), " ") of
+        ["INSERT", "INTO", Key | _] ->
+            [KeySpace, Table] = string:tokens(Key, "."),
+            {"INSERT", KeySpace, Table};
+        ["SELECT" | Rest] ->
+            %% The table follows the first FROM, however many columns.
+            ["FROM", Key | _] = lists:dropwhile(fun(T) -> T =/= "FROM" end, Rest),
             [KeySpace, Table] = string:tokens(Key, "."),
             {"SELECT", KeySpace, Table};
+        ["UPDATE", Key | _] ->
+            [KeySpace, Table] = string:tokens(Key, "."),
+            {"UPDATE", KeySpace, Table};
+        ["DELETE", "FROM", Key | _] ->
+            [KeySpace, Table] = string:tokens(Key, "."),
+            {"DELETE", KeySpace, Table};
+        ["CREATE", "TABLE", "IF", "NOT", "EXISTS", Key | _] ->
+            [KeySpace, Table] = string:tokens(Key, "."),
+            {"CREATE", KeySpace, Table};
+        ["CREATE", "TABLE", Key | _] ->
+            [KeySpace, Table] = string:tokens(Key, "."),
+            {"CREATE", KeySpace, Table};
+        ["CREATE", "COLUMNFAMILY", Key | _] ->
+            [KeySpace, Table] = string:tokens(Key, "."),
+            {"CREATE", KeySpace, Table};
         _ ->
-            case string:tokens(lists:flatten(Query), " ") of
-                ["INSERT", "INTO", Key | _] ->
-                    [KeySpace, Table] = string:tokens(Key, "."),
-                    {"INSERT", KeySpace, Table};
-                ["SELECT", "count(*)", "FROM", Key | _] ->
-                    [KeySpace, Table] = string:tokens(Key, "."),
-                    {"SELECT", KeySpace, Table};
-                ["SELECT", _, "FROM", Key | _] ->
-                    [KeySpace, Table] = string:tokens(Key, "."),
-                    {"SELECT", KeySpace, Table};
-                ["UPDATE", Key | _] ->
-                    [KeySpace, Table] = string:tokens(Key, "."),
-                    {"UPDATE", KeySpace, Table};
-                ["DELETE", "FROM", Key | _] ->
-                    [KeySpace, Table] = string:tokens(Key, "."),
-                    {"DELETE", KeySpace, Table};
-                ["CREATE", "TABLE", "IF", "NOT", "EXISTS", Key | _] ->
-                    [KeySpace, Table] = string:tokens(Key, "."),
-                    {"CREATE", KeySpace, Table};
-                ["CREATE", "TABLE", Key | _] ->
-                    [KeySpace, Table] = string:tokens(Key, "."),
-                    {"CREATE", KeySpace, Table};
-                ["CREATE", "COLUMNFAMILY", Key | _] ->
-                    [KeySpace, Table] = string:tokens(Key, "."),
-                    {"CREATE", KeySpace, Table};
-                _ ->
-                    lager:warning("Unrecgonized Cassandra Query ~p when report to prometheus", [Query]),
-                    undefined
-            end
+            %% Only the verb: some queries carry their values inline.
+            lager:warning("Unrecognized Cassandra Query type ~p when report to prometheus",
+                          [query_verb(Query)]),
+            undefined
     end.

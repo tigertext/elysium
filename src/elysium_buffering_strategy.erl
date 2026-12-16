@@ -35,6 +35,8 @@
 -include("elysium_audit_types.hrl").
 
 %% External API supplied for behaviour implementations to share.
+%% safe_stack/1 is exported for the xmpp log-redaction tests (CP-1050).
+-export([safe_stack/1]).
 -export([
          status/1,
          queue_status/2,
@@ -451,15 +453,27 @@ exec_pending_request(Reply_Ref, Reply_Pid, Node, Sid,
                      {bare_fun, Config, Query_Fun, Args, Consistency}) ->
     try   Reply = Query_Fun(Sid, Args, Consistency),
           Reply_Pid ! {wrr, Reply_Ref, Reply}
-    catch A:B:Trace -> lager:error("Query execution caught ~p:~p for ~p ~p ~9999p~n",
-                             [A,B, Reply_Pid, Args, Trace])
+    catch A:B:Trace -> log_query_crash(A, B, Reply_Pid, "unknown", Trace)
     after _ = checkin_connection(Config, Node, Sid, false)
     end;
 exec_pending_request(Reply_Ref, Reply_Pid, Node, Sid,
                      {mod_fun,  Config, Mod,  Fun, Args, Consistency}) ->
     try   Reply = Mod:Fun(Sid, Args, Consistency),
           Reply_Pid ! {wrr, Reply_Ref, Reply}
-    catch A:B:Trace -> lager:error("Query execution caught ~p:~p for ~p ~p ~9999p~n",
-                             [A,B, Reply_Pid, Args, Trace])
+    catch A:B:Trace -> log_query_crash(A, B, Reply_Pid, elysium_prometheus:query_target(Fun, Args), Trace)
     after _ = checkin_connection(Config, Node, Sid, false)
     end.
+
+%% The reason and the stack frame args can hold the query values (a badmatch,
+%% a function_clause, a gen_server:call exit with the request body): log only
+%% the reason tag and arities.
+log_query_crash(Class, Reason, Reply_Pid, Target, Trace) ->
+    lager:error("Query execution caught ~p:~p for ~p ~s ~9999p~n",
+                [Class, elysium_connection:reason_tag(Reason), Reply_Pid, Target, safe_stack(Trace)]).
+
+safe_stack(Trace) ->
+    [case Frame of
+         {M, F, A, L} when is_list(A) -> {M, F, length(A), L};
+         {F, A, L}    when is_list(A) -> {F, length(A), L};
+         Other                        -> Other
+     end || Frame <- Trace].
